@@ -1,0 +1,26 @@
+import { useState } from 'react'
+import { ArrowRight, GitBranch, GitCompareArrows, Search, ShieldCheck } from 'lucide-react'
+import { type Analysis } from './model'
+import { distance, normalize, score, similarity, THRESHOLD } from './matching'
+import { percent } from './components'
+
+export function MethodPage({ analysis, count }: { analysis: Analysis | null; count: number }) {
+  const [a, setA] = useState('The Clockwork Orchard'), [b, setB] = useState('The Clockwork Orchrd')
+  const [authorA, setAuthorA] = useState('Mira Vale'), [authorB, setAuthorB] = useState('Mira Vale')
+  const result = score({ title: a, author: authorA }, { title: b, author: authorB })
+  return <>
+    <div className="page-header"><div><span className="eyebrow">UNDERSTAND THE CONNECTION</span><h1>A match is a starting point.</h1><p>Transparent matching, thoughtful review. Here is what happens between the two.</p></div></div>
+    <div className="process-grid">{[
+      { icon: Search, n: '01', title: 'Find close neighbors', text: 'A BK-tree organizes normalized titles by edit distance. Its triangle-inequality search prunes unrelated branches.' },
+      { icon: GitCompareArrows, n: '02', title: 'Measure the difference', text: 'Levenshtein distance counts insertions, deletions and substitutions. Title and author scores each contribute 50%.' },
+      { icon: ShieldCheck, n: '03', title: 'Let people decide', text: 'Pairs scoring at least 85% enter the review queue. Two matching votes finalize the decision. No records are merged.' },
+    ].map(({ icon: Icon, n, title, text }) => <article className="process-card" key={n}><span className="process-number">{n}</span><Icon size={25}/><h3>{title}</h3><p>{text}</p></article>)}</div>
+    <section className="panel playground"><div className="section-heading"><div><span className="eyebrow">TRY IT YOURSELF</span><h2>How close is close enough?</h2><p>Change either record and watch the score respond.</p></div><span className="badge duplicate"><i/>Live calculation</span></div>
+      <div className="lab-inputs"><div><span className="eyebrow">RECORD A</span><label>Title<input aria-label="First title" maxLength={200} value={a} onChange={e => setA(e.target.value)}/></label><label>Author<input aria-label="First author" maxLength={200} value={authorA} onChange={e => setAuthorA(e.target.value)}/></label></div><span className="lab-connector">↔</span><div><span className="eyebrow">RECORD B</span><label>Title<input aria-label="Second title" maxLength={200} value={b} onChange={e => setB(e.target.value)}/></label><label>Author<input aria-label="Second author" maxLength={200} value={authorB} onChange={e => setAuthorB(e.target.value)}/></label></div></div>
+      <div className="lab-result" aria-live="polite"><div><small>TITLE SIMILARITY</small><strong>{percent(similarity(a, b))}</strong><span>{distance(normalize(a), normalize(b))} character edits</span></div><span>+</span><div><small>AUTHOR SIMILARITY</small><strong>{percent(similarity(authorA, authorB))}</strong><span>Equal weight</span></div><ArrowRight size={24}/><div className={result >= THRESHOLD ? 'passes' : ''}><small>COMBINED SCORE</small><strong>{percent(result)}</strong><span>{result >= THRESHOLD ? 'Eligible for review' : 'Below the 85% threshold'}</span></div></div>
+      <details className="normalization"><summary>See normalized text</summary><p>Unicode normalization removes accents, folds case and common Arabic/Persian letter variants, and turns punctuation into spaces.</p><code>A: {normalize(a) || '(empty)'}</code><code>B: {normalize(b) || '(empty)'}</code></details>
+    </section>
+    <div className="bottom-grid"><section className="panel algorithm-details"><GitBranch size={26}/><h2>Why a BK-tree?</h2><p>A node contains a title. Each child edge is the Levenshtein distance to its parent. Searching only visits edges within the triangle-inequality window.</p><div className="tree-diagram" aria-label="Example edit-distance tree"><div>book</div><span className="tree-lines">distance 1<span/>distance 2</span><div className="tree-leaves"><span>books</span><span>back</span></div></div><p className="subtle">The candidate radius accounts for the longest title and the combined-score threshold. Every candidate still passes through the exact title-and-author scorer.</p></section>
+      <section className="panel algorithm-details"><span className="eyebrow">LAST ANALYSIS</span><h2>Fewer pairs. Same decisions.</h2>{analysis ? <><dl className="analysis-numbers"><div><dt>Books analyzed</dt><dd>{analysis.books}</dd></div><div><dt>All possible pairs</dt><dd>{analysis.books * (analysis.books - 1) / 2}</dd></div><div><dt>Candidate pairs scored</dt><dd>{analysis.compared}</dd></div><div><dt>New suggestions</dt><dd>{analysis.created}</dd></div></dl><p className="subtle">Candidate scoring counts exclude the edit-distance calculations used to build and search the tree. Worst-case behavior can still be quadratic.</p></> : <p>Run an analysis on your {count}-book catalog to see the results here. Analysis metrics are kept for this browser session.</p>}<div className="notice"><ShieldCheck size={18}/><span>Similarity is a heuristic, not a probability. Different editions and books with similar names still need human judgment.</span></div></section></div>
+  </>
+}
