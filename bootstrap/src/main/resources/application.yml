@@ -1,0 +1,5 @@
+spring:
+  application:
+    name: book-duplicate-resolver
+  profiles:
+    include: mongodb, rest, scheduler
