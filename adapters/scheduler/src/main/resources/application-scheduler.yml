@@ -1,0 +1,5 @@
+resolver:
+  analysis:
+    enabled: ${ANALYSIS_ENABLED:true}
+    delay-ms: ${ANALYSIS_DELAY_MS:3600000}
+    max-books: ${ANALYSIS_MAX_BOOKS:1000}
