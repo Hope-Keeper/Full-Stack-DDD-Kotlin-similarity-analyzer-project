@@ -151,18 +151,25 @@ Lists return arrays, with page numbers starting at zero and sizes from 1 to 100.
 
 Invalid input/malformed JSON returns `400`, missing records `404`, and duplicate votes, finalized or stale suggestions, concurrent changes, and overlapping analysis return `409`. These application errors use `application/problem+json`. Security failures use standard Spring Security `401`/`403` responses.
 
-## Architecture
+## DDD and hexagonal architecture
+
+DDD describes the business model and its consistency boundaries. Hexagonal architecture describes how that model is isolated from HTTP, databases, scheduling and token infrastructure. These are complementary choices, not just folder names. The design follows the inside/outside separation in [Cockburn's original ports-and-adapters article](https://alistair.cockburn.us/hexagonal-architecture).
 
 ```mermaid
 flowchart LR
-    UI[React workspace] --> REST
-    REST[REST adapter] --> APP[Application services]
-    JOB[Scheduler adapter] --> APP
-    APP --> DOMAIN[Domain model and matching]
-    APP --> PORTS[Repository ports]
-    MONGO[MongoDB adapters] -. implement .-> PORTS
+    UI[React / curl] --> REST[REST controllers]
+    REST --> IN[Input ports]
+    JOB[Scheduler] --> IN
+    TEST[Framework-free tests] --> IN
+    APP[Application services] -. implement .-> IN
+    APP --> DOMAIN[Aggregates / value objects / matching]
+    APP --> OUT[Output ports]
+    MONGO[MongoDB repositories] -. implement .-> OUT
+    JWT[JWT token issuer] -. implement .-> OUT
+    ID[UUID generator] -. implement .-> OUT
     BOOT[Bootstrap composition root] -. wires .-> APP
     BOOT -. wires .-> MONGO
+    BOOT -. wires .-> JWT
 ```
 
 - **domain**: immutable books, duplicate-suggestion aggregates, reviews, decision rules, normalization and Levenshtein scoring. No Spring or database imports.
@@ -171,6 +178,70 @@ flowchart LR
 - **bootstrap**: Spring Boot startup and explicit wiring.
 
 Maven enforces the dependency direction: `bootstrap → adapters/* → application → domain`. The domain and application modules have no Spring dependencies. Input ports are small `fun interface` use cases; services implement them, and controllers and scheduled jobs depend on these interfaces. Repository implementations live in the MongoDB adapter.
+
+### Bounded context and ubiquitous language
+
+There is one bounded context: **catalog duplicate resolution**. Here, a book means a catalog record, not a physical copy or a canonical published work. A duplicate means an approved direct relationship between two particular record revisions. It does not mean their contents were merged. Explicit terminology keeps the model within one consistent context; see [Bounded Context](https://martinfowler.com/bliki/BoundedContext.html).
+
+| Term | Meaning in this model |
+|---|---|
+| Book | Identified catalog record with a revision and active/removed lifecycle |
+| Suggestion | A scored, revision-specific pair awaiting or holding a review decision |
+| Review | One immutable APPROVE/REJECT vote from a distinct reviewer identity |
+| Final decision | Two agreeing votes; a split requires a third reviewer |
+| Stale / outdated | Either original identity/revision no longer matches an active book |
+| Duplicate relation | A current, finalized DUPLICATE suggestion; not a separate editable aggregate |
+
+### Aggregate roots and invariant protection
+
+An aggregate root owns changes to its consistency boundary, rather than letting callers mutate its internals; see [DDD Aggregate](https://martinfowler.com/bliki/DDD_Aggregate.html). The two roots here are intentionally small:
+
+- [`Book`](domain/src/main/kotlin/io/github/bookresolver/domain/model/book/Book.kt): `create`, `revise` and `delete` express lifecycle operations. Changes increment the revision, timestamps cannot move backward, and a removed book cannot be revised or deleted again. Its constructor is private; there is no public data-class `copy` operation that can silently resurrect a record.
+- [`DuplicateSuggestion`](domain/src/main/kotlin/io/github/bookresolver/domain/model/suggestion/DuplicateSuggestion.kt): `propose` requires distinct active books and a qualifying score. `review` owns the one-vote-per-reviewer rule and final-decision lock. The review collection is defensively copied and unmodifiable, including through JVM collection casts. Status is derived from votes, not set by a controller.
+
+`restore` is the explicit persistence-rehydration path used by MongoDB mappers. It validates identities, revisions, scores and review history, including chronology and votes after an earlier final decision. It does not create a new revision or replay business actions. Historical scores can be restored without reevaluating the current candidate threshold. REST clients cannot invoke rehydration or set reviews/status directly.
+
+### Value objects and domain services
+
+- `BookRevision` combines a nonblank book identity and nonnegative revision. Matching also requires the referenced book to be active; unrelated books with equal revision numbers are never considered current.
+- `SuggestionPair` is an immutable, canonical ordering of two `BookRevision` values. Ordering keeps each revision attached to its own book. Value equality expresses pair identity and corresponds to MongoDB's unique pair/revision index.
+- `SimilarityScore` validates a finite value in `[0, 1]` and owns the documented 0.85 eligibility threshold. It remains a heuristic, not a probability.
+- `Review` is an immutable value object owned by the suggestion aggregate. It has no separate repository or independent update endpoint.
+- `BookMatcher` and `BkTreeCandidateIndex` are pure domain services for calculations that span records. They know nothing about Spring, JSON, persistence or schedules.
+
+Application services coordinate loading aggregates, invoking their behavior and saving through repository ports. They do not contain HTTP parsing, Mongo queries or JWT signing. Missing records, pagination, use-case orchestration and the analysis execution guard are application concerns; record and voting invariants remain in the domain.
+
+### Ports, adapters and dependency inversion
+
+| Boundary | Contract owned by the application | Concrete collaborator |
+|---|---|---|
+| Catalog and reviews | Create/Update/Delete/Read/Search and Review input use cases | REST controllers |
+| Analysis | `RunAnalysisUseCase` | Manual REST action and scheduler share one service/guard |
+| Public demo access | `CreateDemoSessionUseCase` | Demo session controller |
+| Aggregate persistence | `BookRepository`, `SuggestionRepository` output ports | MongoDB implementations; in-memory implementations in tests |
+| Identity generation | `IdentifierGenerator` output port | UUID implementation wired in bootstrap; deterministic test generator |
+| Demo token issuance | `DemoSessionTokenIssuer` output port | JWT signing adapter in REST security; fake issuer in tests |
+| Time | Standard-library `Clock` abstraction | UTC clock in bootstrap; fixed clock in tests |
+
+The application declares what it needs; adapters implement those contracts. Domain/application never construct a Mongo client or sign tokens. Demo persona and expiry policy live in `DemoSessionService`; token encoding and signing remain an infrastructure concern. `bootstrap` is the composition root and connects concrete collaborators using constructor injection.
+
+REST DTOs and Mongo documents are separate boundary models. Extension functions in `Mappers.kt` translate them; HTTP responses do not serialize aggregate internals or domain review objects directly. Spring Data types stay inside the MongoDB adapter. Adapters do not import each other. A REST security component can implement an output port even though REST controllers are input adapters: direction describes its role, not its directory name.
+
+### Consistency and pragmatic boundaries
+
+Each aggregate is persisted as one document. A suggestion's reviews and final status change atomically with optimistic version checks; book writes conditionally match the expected revision. Aggregates refer to other roots by identity/revision, not mutable object graphs. `version` on a restored suggestion is an opaque concurrency token, not a MongoDB framework type.
+
+There is no transaction spanning a book edit and a suggestion review. Revision-specific suggestions and stale checks make that limitation explicit: a concurrent book change can make a just-saved decision outdated. Duplicate relations are derived from current approved suggestions, so no second relation store can drift out of sync. There is no event sourcing, distributed transaction, distributed scheduler lease, or event bus in this demo. If external event delivery becomes a requirement, its consistency/delivery contract must be designed separately.
+
+In shared mode the backend is authoritative; frontend disabled buttons and validation are usability aids, not enforcement. The optional personal-browser demo has its own TypeScript simulation and tests. It is not a substitute for server-side domain rules.
+
+### Architecture fitness tests
+
+[`ArchitectureTest`](bootstrap/src/test/kotlin/io/github/bookresolver/bootstrap/ArchitectureTest.kt) checks compiled production references (including method bodies, type signatures and annotations) and declared Maven production dependencies. It enforces framework-free inner layers, ports independent of implementations, controllers/schedulers using input ports, persistence using output ports, cross-adapter isolation, MongoDB technology confinement and single-operation input interfaces. A scanner self-test checks representative forbidden references. These static checks do not inspect reflection or arbitrary runtime-loaded dependencies.
+
+Domain regression tests cover lifecycle protection, canonical revision pairs, identity-aware staleness, immutable reviews, valid history restoration and threshold rules. Application tests use fake repositories/token issuers, a fixed clock and deterministic IDs without starting Spring. Integration tests exercise the unchanged REST contracts and real MongoDB concurrency/index behavior.
+
+### Repository layout
 
 ```text
 .
@@ -297,4 +368,3 @@ For an already-installed Chrome, use `PLAYWRIGHT_CHANNEL=chrome npm run test:e2e
 ## Deliberate boundaries
 
 No ontology, external ingestion, generated clients, record merging, multi-instance scheduling, or production account management. Public personas simulate independent reviews for visitors; they do not establish real-world independence. The core demonstration is: create similar records → analyze → collect distinct reviews → read confirmed duplicate relations. Hosting an open playground requires operational monitoring and abuse protection; see the deployment checklist.
-# Full-Stack-Kotlin-similarity-analyzer-project
